@@ -75,9 +75,12 @@ struct SimpleNumericCtx : CpuBaseNumericCtx<T> {
 
     int64_t numElimRows = elim.rowPtr.size() - 1;
     int64_t numSpans = skel.spanStart.size() - 1;
-    std::vector<int64_t> spanToChainOffset(numSpans);
-    for (int64_t sRel = 0UL; sRel < numElimRows; sRel++) {
-      eliminateRowChain(elim, skel, data, sRel, spanToChainOffset);
+    if ((int64_t)spanToChainOffset.size() < numSpans) {
+      spanToChainOffset.resize(numSpans);
+    }
+    int64_t lastTargetLump = -1;
+    for (int64_t sRel = 0L; sRel < numElimRows; sRel++) {
+      eliminateRowChain(elim, skel, data, sRel, spanToChainOffset, lastTargetLump);
     }
   }
 
@@ -146,38 +149,35 @@ struct SimpleNumericCtx : CpuBaseNumericCtx<T> {
                         int64_t srcColDataOffset, int64_t srcRectWidth, int64_t numBlockRows,
                         int64_t numBlockCols) override {
     auto timer = sym.asmblStat.instance(sizeof(T), numBlockRows, numBlockCols);
+    if (numBlockRows <= 0 || numBlockCols <= 0) {
+      return;
+    }
     const CoalescedBlockMatrixSkel& skel = sym.skel;
     const int64_t* chainRowsTillEnd = skel.chainRowsTillEnd.data() + srcColDataOffset;
     const int64_t* pToSpan = skel.chainRowSpan.data() + srcColDataOffset;
     const int64_t* pSpanToChainOffset = spanToChainOffset.data();
     const int64_t* pSpanOffsetInLump = skel.spanOffsetInLump.data();
-
     const T* matRectPtr = tempBuffer.data();
 
-    for (int64_t r = 0; r < numBlockRows; r++) {
-      int64_t rBegin = chainRowsTillEnd[r - 1] - rectRowBegin;
-      int64_t rSize = chainRowsTillEnd[r] - rBegin - rectRowBegin;
-      int64_t rParam = pToSpan[r];
-      int64_t rOffset = pSpanToChainOffset[rParam];
-      const T* matRowPtr = matRectPtr + rBegin * srcRectWidth;
-
-      int64_t cEnd = std::min(numBlockCols, r + 1);
-      for (int64_t c = 0; c < cEnd; c++) {
-        int64_t cStart = chainRowsTillEnd[c - 1] - rectRowBegin;
-        int64_t cSize = chainRowsTillEnd[c] - cStart - rectRowBegin;
-        int64_t offset = rOffset + pSpanOffsetInLump[pToSpan[c]];
-
-        T* dst = data + offset;
-        const T* src = matRowPtr + cStart;
-        stridedMatSub(dst, dstStride, src, srcRectWidth, rSize, cSize);
-      }
+    AsmblColRun stackRuns[64];
+    std::vector<AsmblColRun> heapRuns;
+    AsmblColRun* colRuns = stackRuns;
+    if (numBlockCols > 64) {
+      heapRuns.resize(numBlockCols);
+      colRuns = heapRuns.data();
     }
+    int64_t numRuns = buildAssembleColRuns(chainRowsTillEnd, pToSpan, pSpanOffsetInLump,
+                                           rectRowBegin, numBlockCols, colRuns);
+    assembleRowRange(data, matRectPtr, rectRowBegin, dstStride, srcRectWidth, chainRowsTillEnd,
+                     pToSpan, pSpanToChainOffset, colRuns, numRuns, numBlockCols, 0, numBlockRows);
   }
 
   using CpuBaseNumericCtx<T>::factorLump;
   using CpuBaseNumericCtx<T>::factorSpan;
   using CpuBaseNumericCtx<T>::eliminateRowChain;
   using CpuBaseNumericCtx<T>::stridedMatSub;
+  using CpuBaseNumericCtx<T>::buildAssembleColRuns;
+  using CpuBaseNumericCtx<T>::assembleRowRange;
 
   using CpuBaseNumericCtx<T>::tempBuffer;
   using CpuBaseNumericCtx<T>::spanToChainOffset;
@@ -287,40 +287,57 @@ struct SimpleSolveCtx : CpuBaseSolveCtx<T> {
 
   virtual void assembleVec(int64_t chainColPtr, int64_t numColItems, T* C, int64_t ldc) override {
     auto timer = sym.solveAssVStat.instance();
-    const T* A = tmpBuf.data();
+    if (numColItems <= 0) {
+      return;
+    }
+    const T* __restrict__ A = tmpBuf.data();
     const CoalescedBlockMatrixSkel& skel = sym.skel;
     const int64_t* chainRowsTillEnd = skel.chainRowsTillEnd.data() + chainColPtr;
     const int64_t* toSpan = skel.chainRowSpan.data() + chainColPtr;
     int64_t startRow = chainRowsTillEnd[-1];
-    for (int64_t i = 0; i < numColItems; i++) {
-      int64_t rowOffset = chainRowsTillEnd[i - 1] - startRow;
-      int64_t span = toSpan[i];
-      int64_t spanStart = skel.spanStart[span];
-      int64_t spanSize = skel.spanStart[span + 1] - spanStart;
-
-      Eigen::Map<const MatRMaj<T>> matA(A + rowOffset * nRHS, spanSize, nRHS);
-      OuterStridedCMajMatM<T> matC(C + spanStart, spanSize, nRHS, OuterStride(ldc));
-      matC.noalias() += matA;
+    int64_t nRows = chainRowsTillEnd[numColItems - 1] - startRow;
+    for (int64_t r = 0; r < nRHS; r++) {
+      T* __restrict__ colC = C + r * ldc;
+      const T* __restrict__ colA = A + r * nRows;
+      for (int64_t i = 0; i < numColItems; i++) {
+        int64_t rowOffset = chainRowsTillEnd[i - 1] - startRow;
+        int64_t span = toSpan[i];
+        int64_t spanStart = skel.spanStart[span];
+        int64_t spanSize = skel.spanStart[span + 1] - spanStart;
+        T* __restrict__ dst = colC + spanStart;
+        const T* __restrict__ src = colA + rowOffset;
+        for (int64_t j = 0; j < spanSize; j++) {
+          dst[j] += src[j];
+        }
+      }
     }
   }
 
   virtual void assembleVecT(const T* C, int64_t ldc, int64_t chainColPtr,
                             int64_t numColItems) override {
     auto timer = sym.solveAssVTStat.instance();
-    T* A = tmpBuf.data();
+    if (numColItems <= 0) {
+      return;
+    }
     const CoalescedBlockMatrixSkel& skel = sym.skel;
     const int64_t* chainRowsTillEnd = skel.chainRowsTillEnd.data() + chainColPtr;
     const int64_t* toSpan = skel.chainRowSpan.data() + chainColPtr;
     int64_t startRow = chainRowsTillEnd[-1];
-    for (int64_t i = 0; i < numColItems; i++) {
-      int64_t rowOffset = chainRowsTillEnd[i - 1] - startRow;
-      int64_t span = toSpan[i];
-      int64_t spanStart = skel.spanStart[span];
-      int64_t spanSize = skel.spanStart[span + 1] - spanStart;
-
-      Eigen::Map<MatRMaj<T>> matA(A + rowOffset * nRHS, spanSize, nRHS);
-      OuterStridedCMajMatK<T> matC(C + spanStart, spanSize, nRHS, OuterStride(ldc));
-      matA = matC;
+    int64_t nRows = chainRowsTillEnd[numColItems - 1] - startRow;
+    if ((int64_t)tmpBuf.size() < nRows * nRHS) {
+      tmpBuf.resize(nRows * nRHS);
+    }
+    T* __restrict__ A = tmpBuf.data();
+    for (int64_t r = 0; r < nRHS; r++) {
+      const T* __restrict__ colC = C + r * ldc;
+      T* __restrict__ colA = A + r * nRows;
+      for (int64_t i = 0; i < numColItems; i++) {
+        int64_t rowOffset = chainRowsTillEnd[i - 1] - startRow;
+        int64_t span = toSpan[i];
+        int64_t spanStart = skel.spanStart[span];
+        int64_t spanSize = skel.spanStart[span + 1] - spanStart;
+        std::memcpy(colA + rowOffset, colC + spanStart, spanSize * sizeof(T));
+      }
     }
   }
 

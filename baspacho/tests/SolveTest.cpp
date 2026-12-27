@@ -231,3 +231,140 @@ TEST(Solve, SolveL_SparseElimAndFactor_Many_Blas_float) {
 TEST(Solve, SolveL_SparseElimAndFactor_Many_Ref_float) {
   testSolveL_SparseElimAndFactor_Many<float>([] { return simpleOps(); }, 5);
 }
+
+template <typename T>
+void testSolveEdgeCases(const std::function<OpsPtr()>& genOps) {
+  // Sparse elim + supernodal with mixed small/large spans, multiple nRHS, non-unit stride
+  {
+    auto colBlocks = randomCols(120, 0.04, 91);
+    colBlocks = makeIndependentElimSet(colBlocks, 0, 55);
+    SparseStructure ss = columnsToCscStruct(colBlocks).transpose();
+    vector<int64_t> paramSize(120);
+    const int64_t sizes[] = {1, 2, 3, 4, 6, 16, 18, 34};
+    for (int64_t i = 0; i < 120; i++) {
+      paramSize[i] = sizes[i % 8];
+    }
+
+    auto baseSolver = createSolver(
+        {.findSparseEliminationRanges = false, .numThreads = 1, .backend = BackendFast}, paramSize,
+        ss, {0, 55});
+    CoalescedBlockMatrixSkel skelCopy = baseSolver->skel();
+    std::vector<int64_t> elimRanges = baseSolver->sparseEliminationRanges();
+
+    vector<T> data = randomData<T>(skelCopy.dataSize(), -1.0, 1.0, 88);
+    skelCopy.damp(data, T(0.0), T(skelCopy.order() * 2.5));
+    Matrix<T> origMat = skelCopy.densify(data, /* fillUpperHalf = */ true);
+
+    Solver solver(std::move(skelCopy), std::move(elimRanges), {}, genOps());
+    int64_t order = solver.order();
+
+    // Test addMvFrom (exercises symm + gemv + gemvT + assembleVec + assembleVecT)
+    for (int nRHS : {1, 4, 10}) {
+      int64_t stride = order + 7;
+      vector<T> inData = randomData<T>(stride * nRHS, -1.0, 1.0, 100 + nRHS);
+      vector<T> outData = randomData<T>(stride * nRHS, -1.0, 1.0, 200 + nRHS);
+      vector<T> refOutData = outData;
+      T alpha(2.25);
+      for (int c = 0; c < nRHS; c++) {
+        Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, 1>>(refOutData.data() + c * stride, order) +=
+            alpha * origMat *
+            Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(inData.data() + c * stride,
+                                                                  order);
+      }
+      solver.addMvFrom(data.data(), 0, inData.data(), stride, outData.data(), stride, nRHS, alpha);
+      for (int c = 0; c < nRHS; c++) {
+        auto got =
+            Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, 1>>(outData.data() + c * stride, order);
+        auto ref =
+            Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, 1>>(refOutData.data() + c * stride, order);
+        ASSERT_NEAR((got - ref).norm() / ref.norm(), 0, Epsilon<T>::value2);
+      }
+    }
+
+    // Factor and test full solve across nRHS = {1, 2, 4, 10} and non-unit stride
+    solver.factor(data.data());
+    Eigen::LLT<Matrix<T>> llt(origMat);
+
+    for (int nRHS : {1, 2, 4, 10}) {
+      int64_t stride = order + 5;
+      vector<T> rhsBuf = randomData<T>(stride * nRHS, -1.0, 1.0, 300 + nRHS);
+      vector<T> origRhs = rhsBuf;
+      solver.solve(data.data(), rhsBuf.data(), stride, nRHS);
+      for (int c = 0; c < nRHS; c++) {
+        auto got =
+            Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, 1>>(rhsBuf.data() + c * stride, order);
+        auto b = Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, 1>>(origRhs.data() + c * stride,
+                                                                       order);
+        Eigen::Matrix<T, Eigen::Dynamic, 1> ref = llt.solve(b);
+        ASSERT_NEAR((got - ref).norm() / ref.norm(), 0, Epsilon<T>::value2);
+      }
+    }
+  }
+
+  // Fragmented ops (AddFillNone, nRHS=1) covering small (1,3,6) and large (18) spans
+  {
+    auto colBlocks = randomCols(80, 0.06, 42);
+    SparseStructure ss = columnsToCscStruct(colBlocks);
+    vector<int64_t> paramSize(80);
+    const int64_t sizes[] = {1, 2, 3, 6, 18};
+    for (int64_t i = 0; i < 80; i++) {
+      paramSize[i] = sizes[i % 5];
+    }
+    vector<int64_t> spanStart = paramSize;
+    spanStart.push_back(0);
+    cumSumVec(spanStart);
+    vector<int64_t> lumpToSpan(81);
+    std::iota(lumpToSpan.begin(), lumpToSpan.end(), 0);
+    CoalescedBlockMatrixSkel skel(spanStart, lumpToSpan, ss.ptrs, ss.inds);
+
+    vector<T> data = randomData<T>(skel.dataSize(), -1.0, 1.0, 55);
+    skel.damp(data, T(0.0), T(skel.order() * 2.0));
+    Matrix<T> denseL = skel.densify(data, false);
+    Matrix<T> denseSym = skel.densify(data, true);
+    int64_t order = skel.order();
+
+    Solver solver(std::move(skel), {}, {}, genOps());
+
+    using Vec = Eigen::Matrix<T, Eigen::Dynamic, 1>;
+    vector<T> x = randomData<T>(order, -1.0, 1.0, 56);
+    vector<T> y = randomData<T>(order, -1.0, 1.0, 57);
+    vector<T> yRef = y;
+    T alpha(1.75);
+    Eigen::Map<Vec>(yRef.data(), order) +=
+        alpha * denseSym * Eigen::Map<const Vec>(x.data(), order);
+    solver.addMvFrom(data.data(), 0, x.data(), order, y.data(), order, 1, alpha);
+    ASSERT_NEAR((Eigen::Map<Vec>(y.data(), order) - Eigen::Map<Vec>(yRef.data(), order)).norm() /
+                    Eigen::Map<Vec>(yRef.data(), order).norm(),
+                0, Epsilon<T>::value2);
+
+    vector<T> vL = x;
+    Vec vLRef = denseL.template triangularView<Eigen::Lower>().solve(
+        Eigen::Map<const Vec>(x.data(), order));
+    solver.solveL(data.data(), vL.data(), order, 1);
+    ASSERT_NEAR((Eigen::Map<Vec>(vL.data(), order) - vLRef).norm() / vLRef.norm(), 0,
+                Epsilon<T>::value2);
+
+    vector<T> vLt = x;
+    Vec vLtRef = denseL.template triangularView<Eigen::Lower>().adjoint().solve(
+        Eigen::Map<const Vec>(x.data(), order));
+    solver.solveLt(data.data(), vLt.data(), order, 1);
+    ASSERT_NEAR((Eigen::Map<Vec>(vLt.data(), order) - vLtRef).norm() / vLtRef.norm(), 0,
+                Epsilon<T>::value2);
+  }
+}
+
+TEST(Solve, EdgeCases_Blas1T_double) {
+  testSolveEdgeCases<double>([] { return fastOps(1); });
+}
+
+TEST(Solve, EdgeCases_Blas4T_double) {
+  testSolveEdgeCases<double>([] { return fastOps(4); });
+}
+
+TEST(Solve, EdgeCases_Blas1T_float) {
+  testSolveEdgeCases<float>([] { return fastOps(1); });
+}
+
+TEST(Solve, EdgeCases_Ref_double) {
+  testSolveEdgeCases<double>([] { return simpleOps(); });
+}

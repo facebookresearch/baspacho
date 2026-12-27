@@ -233,3 +233,105 @@ TEST(Factor, SparseElimAndFactor_Many_Blas_float) {
 TEST(Factor, SparseElimAndFactor_Many_Ref_float) {
   testSparseElimAndFactor_Many<float>([] { return simpleOps(); });
 }
+
+template <typename T>
+void testVerySparseElimAndLargeBlocks(const std::function<OpsPtr()>& genOps) {
+  // Very sparse Schur set triggering eliminateVerySparseRowChain (colLump.size() <= 3 * numRows)
+  {
+    int64_t numSchur = 120;
+    int64_t numBase = 60;
+    vector<set<int64_t>> colBlocks(numSchur + numBase);
+    for (int64_t i = 0; i < numSchur + numBase; i++) {
+      colBlocks[i].insert(i);
+    }
+    for (int64_t i = 0; i < numSchur; i++) {
+      // Connect each Schur node to 1 or 2 base nodes so average degree <= 3
+      colBlocks[i].insert(numSchur + (i % numBase));
+      if (i % 3 == 0) {
+        colBlocks[i].insert(numSchur + ((i + 7) % numBase));
+      }
+    }
+    for (int64_t i = 0; i < numBase - 1; i++) {
+      colBlocks[numSchur + i].insert(numSchur + i + 1);
+      if (i + 5 < numBase) {
+        colBlocks[numSchur + i].insert(numSchur + i + 5);
+      }
+    }
+    SparseStructure ss = columnsToCscStruct(colBlocks).transpose();
+    vector<int64_t> paramSize(numSchur + numBase);
+    const int64_t sizes[] = {1, 2, 3, 4, 5, 6, 7};
+    for (int64_t i = 0; i < numSchur + numBase; i++) {
+      paramSize[i] = sizes[i % 7];
+    }
+
+    auto solver =
+        createSolver({.findSparseEliminationRanges = true, .numThreads = 1, .backend = BackendFast},
+                     paramSize, ss, {0, numSchur});
+    // Also test with the requested Ops backend directly using the generated skeleton
+    CoalescedBlockMatrixSkel skelCopy = solver->skel();
+    std::vector<int64_t> elimRanges = solver->sparseEliminationRanges();
+    ASSERT_GE(elimRanges.size(), 2);
+
+    vector<T> data = randomData<T>(skelCopy.dataSize(), -1.0, 1.0, 123);
+    skelCopy.damp(data, T(0.0), T(skelCopy.order() * 2.0));
+
+    Matrix<T> verifyMat = skelCopy.densify(data);
+    Eigen::LLT<Eigen::Ref<Matrix<T>>> llt(verifyMat);
+
+    Solver s(std::move(skelCopy), std::move(elimRanges), {}, genOps());
+    s.factor(data.data());
+    Matrix<T> computedMat = s.skel().densify(data);
+
+    ASSERT_NEAR(Matrix<T>((verifyMat - computedMat).template triangularView<Eigen::Lower>()).norm(),
+                0, Epsilon<T>::value2);
+  }
+
+  // Mixed small and large block sizes (>16) plus wide supernode (>64 block cols in assemble)
+  {
+    auto colBlocks = randomCols(140, 0.08, 77);
+    colBlocks = makeIndependentElimSet(colBlocks, 0, 55);
+    SparseStructure ss = columnsToCscStruct(colBlocks).transpose();
+    vector<int64_t> paramSize(140);
+    const int64_t sizes[] = {1, 2, 3, 4, 5, 6, 16, 19};
+    for (int64_t i = 0; i < 140; i++) {
+      paramSize[i] = sizes[i % 8];
+    }
+
+    auto baseSolver = createSolver(
+        {.findSparseEliminationRanges = false, .numThreads = 1, .backend = BackendFast}, paramSize,
+        ss, {0, 55});
+    CoalescedBlockMatrixSkel skelCopy = baseSolver->skel();
+    std::vector<int64_t> elimRanges = baseSolver->sparseEliminationRanges();
+
+    vector<T> data = randomData<T>(skelCopy.dataSize(), -1.0, 1.0, 321);
+    skelCopy.damp(data, T(0.0), T(skelCopy.order() * 2.5));
+
+    Matrix<T> verifyMat = skelCopy.densify(data);
+    Eigen::LLT<Eigen::Ref<Matrix<T>>> llt(verifyMat);
+
+    Solver s(std::move(skelCopy), std::move(elimRanges), {}, genOps());
+    s.factor(data.data());
+    Matrix<T> computedMat = s.skel().densify(data);
+
+    ASSERT_NEAR(
+        Matrix<T>((verifyMat - computedMat).template triangularView<Eigen::Lower>()).norm() /
+            Matrix<T>(verifyMat.template triangularView<Eigen::Lower>()).norm(),
+        0, Epsilon<T>::value2);
+  }
+}
+
+TEST(Factor, VerySparseAndEdgeBlockSizes_Blas1T_double) {
+  testVerySparseElimAndLargeBlocks<double>([] { return fastOps(1); });
+}
+
+TEST(Factor, VerySparseAndEdgeBlockSizes_Blas4T_double) {
+  testVerySparseElimAndLargeBlocks<double>([] { return fastOps(4); });
+}
+
+TEST(Factor, VerySparseAndEdgeBlockSizes_Blas1T_float) {
+  testVerySparseElimAndLargeBlocks<float>([] { return fastOps(1); });
+}
+
+TEST(Factor, VerySparseAndEdgeBlockSizes_Ref_double) {
+  testVerySparseElimAndLargeBlocks<double>([] { return simpleOps(); });
+}
