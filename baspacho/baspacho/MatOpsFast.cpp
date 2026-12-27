@@ -106,13 +106,17 @@ struct BlasNumericCtx : CpuBaseNumericCtx<T> {
     if (elim.colLump.size() > 3 * (elim.rowPtr.size() - 1)) {
       int64_t numSpans = skel.spanStart.size() - 1;
       if (!sym.useThreads) {
-        std::vector<int64_t> spanToChainOffset(numSpans);
+        if ((int64_t)spanToChainOffset.size() < numSpans) {
+          spanToChainOffset.resize(numSpans);
+        }
+        int64_t lastTargetLump = -1;
         for (int64_t sRel = 0L; sRel < numElimRows; sRel++) {
-          eliminateRowChain(elim, skel, data, sRel, spanToChainOffset);
+          eliminateRowChain(elim, skel, data, sRel, spanToChainOffset, lastTargetLump);
         }
       } else {
         struct ElimContext {
           std::vector<int64_t> spanToChainOffset;
+          int64_t lastTargetLump = -1;
           explicit ElimContext(int64_t numSpans) : spanToChainOffset(numSpans) {}
         };
         vector<ElimContext> contexts;
@@ -122,7 +126,8 @@ struct BlasNumericCtx : CpuBaseNumericCtx<T> {
             dispenso::makeChunkedRange(0L, numElimRows, 5L),
             [&](ElimContext& ctx, int64_t sBegin, int64_t sEnd) {
               for (int64_t sRel = sBegin; sRel < sEnd; sRel++) {
-                eliminateRowChain(elim, skel, data, sRel, ctx.spanToChainOffset);
+                eliminateRowChain(elim, skel, data, sRel, ctx.spanToChainOffset,
+                                  ctx.lastTargetLump);
               }
             });
       }
@@ -170,6 +175,9 @@ struct BlasNumericCtx : CpuBaseNumericCtx<T> {
                         int64_t srcColDataOffset, int64_t srcRectWidth, int64_t numBlockRows,
                         int64_t numBlockCols) override {
     auto timer = sym.asmblStat.instance(sizeof(T), numBlockRows, numBlockCols);
+    if (numBlockRows <= 0 || numBlockCols <= 0) {
+      return;
+    }
     const CoalescedBlockMatrixSkel& skel = sym.skel;
     const int64_t* chainRowsTillEnd = skel.chainRowsTillEnd.data() + srcColDataOffset;
     const int64_t* pToSpan = skel.chainRowSpan.data() + srcColDataOffset;
@@ -177,50 +185,28 @@ struct BlasNumericCtx : CpuBaseNumericCtx<T> {
     const int64_t* pSpanOffsetInLump = skel.spanOffsetInLump.data();
     const T* matRectPtr = tempBuffer.data();
 
-    if (!sym.useThreads) {
-      // non-threaded reference implementation:
-      for (int64_t r = 0; r < numBlockRows; r++) {
-        int64_t rBegin = chainRowsTillEnd[r - 1] - rectRowBegin;
-        int64_t rSize = chainRowsTillEnd[r] - rBegin - rectRowBegin;
-        int64_t rParam = pToSpan[r];
-        int64_t rOffset = pSpanToChainOffset[rParam];
-        const T* matRowPtr = matRectPtr + rBegin * srcRectWidth;
+    AsmblColRun stackRuns[64];
+    std::vector<AsmblColRun> heapRuns;
+    AsmblColRun* colRuns = stackRuns;
+    if (numBlockCols > 64) {
+      heapRuns.resize(numBlockCols);
+      colRuns = heapRuns.data();
+    }
+    int64_t numRuns = buildAssembleColRuns(chainRowsTillEnd, pToSpan, pSpanOffsetInLump,
+                                           rectRowBegin, numBlockCols, colRuns);
 
-        int64_t cEnd = std::min(numBlockCols, r + 1);
-        for (int64_t c = 0; c < cEnd; c++) {
-          int64_t cStart = chainRowsTillEnd[c - 1] - rectRowBegin;
-          int64_t cSize = chainRowsTillEnd[c] - cStart - rectRowBegin;
-          int64_t offset = rOffset + pSpanOffsetInLump[pToSpan[c]];
-
-          T* dst = data + offset;
-          const T* src = matRowPtr + cStart;
-          stridedMatSub(dst, dstStride, src, srcRectWidth, rSize, cSize);
-        }
-      }
+    if (!sym.useThreads || numBlockRows < 8 || numBlockRows * srcRectWidth < 2048) {
+      assembleRowRange(data, matRectPtr, rectRowBegin, dstStride, srcRectWidth, chainRowsTillEnd,
+                       pToSpan, pSpanToChainOffset, colRuns, numRuns, numBlockCols, 0,
+                       numBlockRows);
     } else {
       dispenso::TaskSet taskSet(sym.threadPool);
-      dispenso::parallel_for(taskSet, dispenso::makeChunkedRange(0L, numBlockRows, 3L),
+      dispenso::parallel_for(taskSet, dispenso::makeChunkedRange(0L, numBlockRows, 8L),
                              [&](int64_t rFrom, int64_t rTo) {
-                               for (int64_t r = rFrom; r < rTo; r++) {
-                                 int64_t rBegin = chainRowsTillEnd[r - 1] - rectRowBegin;
-                                 int64_t rSize = chainRowsTillEnd[r] - rBegin - rectRowBegin;
-                                 int64_t rParam = pToSpan[r];
-                                 int64_t rOffset = pSpanToChainOffset[rParam];
-                                 const T* matRowPtr = matRectPtr + rBegin * srcRectWidth;
-
-                                 int64_t cEnd = std::min(numBlockCols, r + 1);
-                                 int64_t nextCStart = chainRowsTillEnd[-1] - rectRowBegin;
-                                 for (int64_t c = 0; c < cEnd; c++) {
-                                   int64_t cStart = nextCStart;
-                                   nextCStart = chainRowsTillEnd[c] - rectRowBegin;
-                                   int64_t cSize = nextCStart - cStart;
-                                   int64_t offset = rOffset + pSpanOffsetInLump[pToSpan[c]];
-
-                                   T* dst = data + offset;
-                                   const T* src = matRowPtr + cStart;
-                                   stridedMatSub(dst, dstStride, src, srcRectWidth, rSize, cSize);
-                                 }
-                               }
+                               assembleRowRange(data, matRectPtr, rectRowBegin, dstStride,
+                                                srcRectWidth, chainRowsTillEnd, pToSpan,
+                                                pSpanToChainOffset, colRuns, numRuns, numBlockCols,
+                                                rFrom, rTo);
                              });
     }
   }
@@ -230,6 +216,8 @@ struct BlasNumericCtx : CpuBaseNumericCtx<T> {
   using CpuBaseNumericCtx<T>::eliminateRowChain;
   using CpuBaseNumericCtx<T>::eliminateVerySparseRowChain;
   using CpuBaseNumericCtx<T>::stridedMatSub;
+  using CpuBaseNumericCtx<T>::buildAssembleColRuns;
+  using CpuBaseNumericCtx<T>::assembleRowRange;
 
   using CpuBaseNumericCtx<T>::tempBuffer;
   using CpuBaseNumericCtx<T>::spanToChainOffset;
@@ -265,13 +253,18 @@ void BlasNumericCtx<double>::trsm(int64_t n, int64_t k, double* data, int64_t of
 
     // col-major's upper = (row-major's lower).transpose()
     Eigen::Map<const MatCMajD> matA(data + offA, n, n);
-    dispenso::TaskSet taskSet(sym.threadPool);
-    dispenso::parallel_for(
-        taskSet, dispenso::makeChunkedRange(0L, k, 16L), [&](int64_t k1, int64_t k2) {
-          Eigen::Map<MatRMaj<double>> matB(data + offB + n * k1, k2 - k1, n);
-          matA.template triangularView<Eigen::Upper>().template solveInPlace<Eigen::OnTheRight>(
-              matB);
-        });
+    if (!sym.useThreads || k <= 16) {
+      Eigen::Map<MatRMaj<double>> matB(data + offB, k, n);
+      matA.template triangularView<Eigen::Upper>().template solveInPlace<Eigen::OnTheRight>(matB);
+    } else {
+      dispenso::TaskSet taskSet(sym.threadPool);
+      dispenso::parallel_for(
+          taskSet, dispenso::makeChunkedRange(0L, k, 16L), [&](int64_t k1, int64_t k2) {
+            Eigen::Map<MatRMaj<double>> matB(data + offB + n * k1, k2 - k1, n);
+            matA.template triangularView<Eigen::Upper>().template solveInPlace<Eigen::OnTheRight>(
+                matB);
+          });
+    }
     return;
   }
 
@@ -290,13 +283,18 @@ void BlasNumericCtx<float>::trsm(int64_t n, int64_t k, float* data, int64_t offA
 
     // col-major's upper = (row-major's lower).transpose()
     Eigen::Map<const MatCMajD> matA(data + offA, n, n);
-    dispenso::TaskSet taskSet(sym.threadPool);
-    dispenso::parallel_for(
-        taskSet, dispenso::makeChunkedRange(0L, k, 16L), [&](int64_t k1, int64_t k2) {
-          Eigen::Map<MatRMaj<float>> matB(data + offB + n * k1, k2 - k1, n);
-          matA.template triangularView<Eigen::Upper>().template solveInPlace<Eigen::OnTheRight>(
-              matB);
-        });
+    if (!sym.useThreads || k <= 16) {
+      Eigen::Map<MatRMaj<float>> matB(data + offB, k, n);
+      matA.template triangularView<Eigen::Upper>().template solveInPlace<Eigen::OnTheRight>(matB);
+    } else {
+      dispenso::TaskSet taskSet(sym.threadPool);
+      dispenso::parallel_for(
+          taskSet, dispenso::makeChunkedRange(0L, k, 16L), [&](int64_t k1, int64_t k2) {
+            Eigen::Map<MatRMaj<float>> matB(data + offB + n * k1, k2 - k1, n);
+            matA.template triangularView<Eigen::Upper>().template solveInPlace<Eigen::OnTheRight>(
+                matB);
+          });
+    }
     return;
   }
 
@@ -392,86 +390,36 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
         int64_t lumpSize = skel.lumpStart[lump + 1] - lumpStart;
         int64_t colStart = skel.chainColPtr[lump];
         int64_t diagDataPtr = skel.chainData[colStart];
-
-        // in-place lower diag cholesky dec on diagonal block
-        Eigen::Map<const MatRMaj<T>> diagBlock(data + diagDataPtr, lumpSize, lumpSize);
-        OuterStridedCMajMatM<T> matC(C + lumpStart, lumpSize, nRHS, OuterStride(ldc));
-        diagBlock.template triangularView<Eigen::Lower>().solveInPlace(matC);
+        smallSolveL(data + diagDataPtr, lumpSize, C + lumpStart, ldc, nRHS);
       }
     } else {
       dispenso::TaskSet taskSet(sym.threadPool);
-      dispenso::parallel_for(
-          taskSet, dispenso::makeChunkedRange(lumpsBegin, lumpsEnd, 5L),
-          [&](int64_t lBegin, int64_t lEnd) {
-            for (int64_t lump = lBegin; lump < lEnd; lump++) {
-              int64_t lumpStart = skel.lumpStart[lump];
-              int64_t lumpSize = skel.lumpStart[lump + 1] - lumpStart;
-              int64_t colStart = skel.chainColPtr[lump];
-              int64_t diagDataPtr = skel.chainData[colStart];
-
-              // in-place lower diag cholesky dec on diagonal block
-              Eigen::Map<const MatRMaj<T>> diagBlock(data + diagDataPtr, lumpSize, lumpSize);
-              OuterStridedCMajMatM<T> matC(C + lumpStart, lumpSize, nRHS, OuterStride(ldc));
-              diagBlock.template triangularView<Eigen::Lower>().solveInPlace(matC);
-            }
-          });
+      dispenso::parallel_for(taskSet, dispenso::makeChunkedRange(lumpsBegin, lumpsEnd, 16L),
+                             [&](int64_t lBegin, int64_t lEnd) {
+                               for (int64_t lump = lBegin; lump < lEnd; lump++) {
+                                 int64_t lumpStart = skel.lumpStart[lump];
+                                 int64_t lumpSize = skel.lumpStart[lump + 1] - lumpStart;
+                                 int64_t colStart = skel.chainColPtr[lump];
+                                 int64_t diagDataPtr = skel.chainData[colStart];
+                                 smallSolveL(data + diagDataPtr, lumpSize, C + lumpStart, ldc,
+                                             nRHS);
+                               }
+                             });
     }
 
+    int64_t numElimRows = elim.rowPtr.size() - 1;
     if (!sym.useThreads) {
-      int64_t numElimRows = elim.rowPtr.size() - 1;
       for (int64_t sRel = 0L; sRel < numElimRows; sRel++) {
-        int64_t rowSpan = sRel + elim.spanRowBegin;
-        int64_t rowSpanStart = skel.spanStart[rowSpan];
-        int64_t rowSpanSize = skel.spanStart[rowSpan + 1] - rowSpanStart;
-        OuterStridedCMajMatM<T> matQ(C + rowSpanStart, rowSpanSize, nRHS, OuterStride(ldc));
-
-        for (int64_t i = elim.rowPtr[sRel], iEnd = elim.rowPtr[sRel + 1]; i < iEnd; i++) {
-          int64_t lump = elim.colLump[i];
-          int64_t lumpStart = skel.lumpStart[lump];
-          int64_t lumpSize = skel.lumpStart[lump + 1] - lumpStart;
-          int64_t chainColOrd = elim.chainColOrd[i];
-          BASPACHO_CHECK_GE(chainColOrd,
-                            1);  // there must be a diagonal block
-
-          int64_t ptr = skel.chainColPtr[lump] + chainColOrd;
-          BASPACHO_CHECK_EQ(skel.chainRowSpan[ptr], rowSpan);
-          int64_t blockPtr = skel.chainData[ptr];
-
-          Eigen::Map<const MatRMaj<T>> block(data + blockPtr, rowSpanSize, lumpSize);
-          OuterStridedCMajMatM<T> matC(C + lumpStart, lumpSize, nRHS, OuterStride(ldc));
-          matQ -= block * matC;
-        }
+        sparseElimSolveLRow(elim, skel, data, sRel, C, ldc, nRHS);
       }
     } else {
-      int64_t numElimRows = elim.rowPtr.size() - 1;
       dispenso::TaskSet taskSet(sym.threadPool);
-      dispenso::parallel_for(
-          taskSet, dispenso::makeChunkedRange(0L, numElimRows, 5L),
-          [&, this](int64_t sBegin, int64_t sEnd) {
-            for (int64_t sRel = sBegin; sRel < sEnd; sRel++) {
-              int64_t rowSpan = sRel + elim.spanRowBegin;
-              int64_t rowSpanStart = skel.spanStart[rowSpan];
-              int64_t rowSpanSize = skel.spanStart[rowSpan + 1] - rowSpanStart;
-              OuterStridedCMajMatM<T> matQ(C + rowSpanStart, rowSpanSize, nRHS, OuterStride(ldc));
-
-              for (int64_t i = elim.rowPtr[sRel], iEnd = elim.rowPtr[sRel + 1]; i < iEnd; i++) {
-                int64_t lump = elim.colLump[i];
-                int64_t lumpStart = skel.lumpStart[lump];
-                int64_t lumpSize = skel.lumpStart[lump + 1] - lumpStart;
-                int64_t chainColOrd = elim.chainColOrd[i];
-                BASPACHO_CHECK_GE(chainColOrd,
-                                  1);  // there must be a diagonal block
-
-                int64_t ptr = skel.chainColPtr[lump] + chainColOrd;
-                BASPACHO_CHECK_EQ(skel.chainRowSpan[ptr], rowSpan);
-                int64_t blockPtr = skel.chainData[ptr];
-
-                Eigen::Map<const MatRMaj<T>> block(data + blockPtr, rowSpanSize, lumpSize);
-                OuterStridedCMajMatM<T> matC(C + lumpStart, lumpSize, nRHS, OuterStride(ldc));
-                matQ -= block * matC;
-              }
-            }
-          });
+      dispenso::parallel_for(taskSet, dispenso::makeChunkedRange(0L, numElimRows, 5L),
+                             [&, this](int64_t sBegin, int64_t sEnd) {
+                               for (int64_t sRel = sBegin; sRel < sEnd; sRel++) {
+                                 sparseElimSolveLRow(elim, skel, data, sRel, C, ldc, nRHS);
+                               }
+                             });
     }
   }
 
@@ -482,53 +430,16 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
 
     if (!sym.useThreads) {
       for (int64_t lump = lumpsBegin; lump < lumpsEnd; lump++) {
-        int64_t lumpStart = skel.lumpStart[lump];
-        int64_t lumpSize = skel.lumpStart[lump + 1] - lumpStart;
-        int64_t colStart = skel.chainColPtr[lump];
-        int64_t colEnd = skel.chainColPtr[lump + 1];
-        OuterStridedCMajMatM<T> matC(C + lumpStart, lumpSize, nRHS, OuterStride(ldc));
-
-        for (int64_t colPtr = colStart + 1; colPtr < colEnd; colPtr++) {
-          int64_t rowSpan = skel.chainRowSpan[colPtr];
-          int64_t rowSpanStart = skel.spanStart[rowSpan];
-          int64_t rowSpanSize = skel.spanStart[rowSpan + 1] - rowSpanStart;
-          int64_t blockPtr = skel.chainData[colPtr];
-          Eigen::Map<const MatRMaj<T>> block(data + blockPtr, rowSpanSize, lumpSize);
-          OuterStridedCMajMatM<T> matQ(C + rowSpanStart, rowSpanSize, nRHS, OuterStride(ldc));
-          matC -= block.transpose() * matQ;
-        }
-
-        int64_t diagDataPtr = skel.chainData[colStart];
-        Eigen::Map<const MatRMaj<T>> diagBlock(data + diagDataPtr, lumpSize, lumpSize);
-        diagBlock.template triangularView<Eigen::Lower>().adjoint().solveInPlace(matC);
+        sparseElimSolveLtLump(skel, data, lump, C, ldc, nRHS);
       }
     } else {
       dispenso::TaskSet taskSet(sym.threadPool);
-      dispenso::parallel_for(
-          taskSet, dispenso::makeChunkedRange(lumpsBegin, lumpsEnd, 5L),
-          [&](int64_t lBegin, int64_t lEnd) {
-            for (int64_t lump = lBegin; lump < lEnd; lump++) {
-              int64_t lumpStart = skel.lumpStart[lump];
-              int64_t lumpSize = skel.lumpStart[lump + 1] - lumpStart;
-              int64_t colStart = skel.chainColPtr[lump];
-              int64_t colEnd = skel.chainColPtr[lump + 1];
-              OuterStridedCMajMatM<T> matC(C + lumpStart, lumpSize, nRHS, OuterStride(ldc));
-
-              for (int64_t colPtr = colStart + 1; colPtr < colEnd; colPtr++) {
-                int64_t rowSpan = skel.chainRowSpan[colPtr];
-                int64_t rowSpanStart = skel.spanStart[rowSpan];
-                int64_t rowSpanSize = skel.spanStart[rowSpan + 1] - rowSpanStart;
-                int64_t blockPtr = skel.chainData[colPtr];
-                Eigen::Map<const MatRMaj<T>> block(data + blockPtr, rowSpanSize, lumpSize);
-                OuterStridedCMajMatM<T> matQ(C + rowSpanStart, rowSpanSize, nRHS, OuterStride(ldc));
-                matC -= block.transpose() * matQ;
-              }
-
-              int64_t diagDataPtr = skel.chainData[colStart];
-              Eigen::Map<const MatRMaj<T>> diagBlock(data + diagDataPtr, lumpSize, lumpSize);
-              diagBlock.template triangularView<Eigen::Lower>().adjoint().solveInPlace(matC);
-            }
-          });
+      dispenso::parallel_for(taskSet, dispenso::makeChunkedRange(lumpsBegin, lumpsEnd, 16L),
+                             [&](int64_t lBegin, int64_t lEnd) {
+                               for (int64_t lump = lBegin; lump < lEnd; lump++) {
+                                 sparseElimSolveLtLump(skel, data, lump, C, ldc, nRHS);
+                               }
+                             });
     }
   }
 
@@ -543,32 +454,45 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
                     int64_t offA, int64_t lda, T alpha) override;
 #endif  // BASPACHO_USE_BLAS
 
-  static inline void stridedTransAdd(T* dst, int64_t dstStride, const T* src, int64_t srcStride,
-                                     int64_t rSize, int64_t cSize) {
-    for (uint j = 0; j < rSize; j++) {
-      T* pDst = dst + j;
-      for (uint i = 0; i < cSize; i++) {
-        *pDst += src[i];
-        pDst += dstStride;
-      }
-      src += srcStride;
-    }
-  }
-
   virtual void assembleVec(int64_t chainColPtr, int64_t numColItems, T* C, int64_t ldc) override {
     auto timer = sym.solveAssVStat.instance();
-    const T* A = tmpBuf.data();
+    if (numColItems <= 0) {
+      return;
+    }
+    const T* __restrict__ A = tmpBuf.data();
     const CoalescedBlockMatrixSkel& skel = sym.skel;
     const int64_t* chainRowsTillEnd = skel.chainRowsTillEnd.data() + chainColPtr;
     const int64_t* toSpan = skel.chainRowSpan.data() + chainColPtr;
     int64_t startRow = chainRowsTillEnd[-1];
-    for (int64_t i = 0; i < numColItems; i++) {
-      int64_t rowOffset = chainRowsTillEnd[i - 1] - startRow;
-      int64_t span = toSpan[i];
-      int64_t spanStart = skel.spanStart[span];
-      int64_t spanSize = skel.spanStart[span + 1] - spanStart;
-
-      stridedTransAdd(C + spanStart, ldc, A + rowOffset * nRHS, nRHS, spanSize, nRHS);
+    int64_t nRows = chainRowsTillEnd[numColItems - 1] - startRow;
+    if (nRHS == 1) {
+      for (int64_t i = 0; i < numColItems; i++) {
+        int64_t rowOffset = chainRowsTillEnd[i - 1] - startRow;
+        int64_t span = toSpan[i];
+        int64_t spanStart = skel.spanStart[span];
+        int64_t spanSize = skel.spanStart[span + 1] - spanStart;
+        T* __restrict__ dst = C + spanStart;
+        const T* __restrict__ src = A + rowOffset;
+        for (int64_t j = 0; j < spanSize; j++) {
+          dst[j] += src[j];
+        }
+      }
+      return;
+    }
+    for (int64_t r = 0; r < nRHS; r++) {
+      T* __restrict__ colC = C + r * ldc;
+      const T* __restrict__ colA = A + r * nRows;
+      for (int64_t i = 0; i < numColItems; i++) {
+        int64_t rowOffset = chainRowsTillEnd[i - 1] - startRow;
+        int64_t span = toSpan[i];
+        int64_t spanStart = skel.spanStart[span];
+        int64_t spanSize = skel.spanStart[span + 1] - spanStart;
+        T* __restrict__ dst = colC + spanStart;
+        const T* __restrict__ src = colA + rowOffset;
+        for (int64_t j = 0; j < spanSize; j++) {
+          dst[j] += src[j];
+        }
+      }
     }
   }
 
@@ -580,33 +504,41 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
                      int64_t lda, T alpha) override;
 #endif
 
-  static inline void stridedTransSet(T* dst, int64_t dstStride, const T* src, int64_t srcStride,
-                                     int64_t rSize, int64_t cSize) {
-    for (uint j = 0; j < rSize; j++) {
-      T* pDst = dst + j;
-      for (uint i = 0; i < cSize; i++) {
-        *pDst = src[i];
-        pDst += dstStride;
-      }
-      src += srcStride;
-    }
-  }
-
   virtual void assembleVecT(const T* C, int64_t ldc, /* int64_t nRHS, T* A, */
                             int64_t chainColPtr, int64_t numColItems) override {
     auto timer = sym.solveAssVTStat.instance();
-    T* A = tmpBuf.data();
+    if (numColItems <= 0) {
+      return;
+    }
     const CoalescedBlockMatrixSkel& skel = sym.skel;
     const int64_t* chainRowsTillEnd = skel.chainRowsTillEnd.data() + chainColPtr;
     const int64_t* toSpan = skel.chainRowSpan.data() + chainColPtr;
     int64_t startRow = chainRowsTillEnd[-1];
-    for (int64_t i = 0; i < numColItems; i++) {
-      int64_t rowOffset = chainRowsTillEnd[i - 1] - startRow;
-      int64_t span = toSpan[i];
-      int64_t spanStart = skel.spanStart[span];
-      int64_t spanSize = skel.spanStart[span + 1] - spanStart;
-
-      stridedTransSet(A + rowOffset * nRHS, nRHS, C + spanStart, ldc, nRHS, spanSize);
+    int64_t nRows = chainRowsTillEnd[numColItems - 1] - startRow;
+    if ((int64_t)tmpBuf.size() < nRows * nRHS) {
+      tmpBuf.resize(nRows * nRHS);
+    }
+    T* __restrict__ A = tmpBuf.data();
+    if (nRHS == 1) {
+      for (int64_t i = 0; i < numColItems; i++) {
+        int64_t rowOffset = chainRowsTillEnd[i - 1] - startRow;
+        int64_t span = toSpan[i];
+        int64_t spanStart = skel.spanStart[span];
+        int64_t spanSize = skel.spanStart[span + 1] - spanStart;
+        std::memcpy(A + rowOffset, C + spanStart, spanSize * sizeof(T));
+      }
+      return;
+    }
+    for (int64_t r = 0; r < nRHS; r++) {
+      const T* __restrict__ colC = C + r * ldc;
+      T* __restrict__ colA = A + r * nRows;
+      for (int64_t i = 0; i < numColItems; i++) {
+        int64_t rowOffset = chainRowsTillEnd[i - 1] - startRow;
+        int64_t span = toSpan[i];
+        int64_t spanStart = skel.spanStart[span];
+        int64_t spanSize = skel.spanStart[span + 1] - spanStart;
+        std::memcpy(colA + rowOffset, colC + spanStart, spanSize * sizeof(T));
+      }
     }
   }
 
@@ -620,16 +552,81 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
       for (int64_t s = spanBegin; s < spanEnd; s++) {
         int64_t sBegin = skel.spanStart[s];
         int64_t sSize = skel.spanStart[s + 1] - sBegin;
+        int64_t cPtr = skel.chainColPtr[s];
+
+        if (sSize <= kSmallSolveMax) {
+          T xScaled[kSmallSolveMax];
+          T yAcc[kSmallSolveMax];
+          const T* xS = x + sBegin;
+          for (int64_t j = 0; j < sSize; j++) {
+            xScaled[j] = xS[j] * alpha;
+            yAcc[j] = 0;
+          }
+
+          // diagonal (lower + strictly lower transpose)
+          const T* __restrict__ dPtr = data + skel.chainData[cPtr];
+          for (int64_t i = 0; i < sSize; i++, dPtr += sSize) {
+            const T xi = xScaled[i];
+            T sum = dPtr[i] * xi;
+            for (int64_t j = 0; j < i; j++) {
+              const T dij = dPtr[j];
+              sum += dij * xScaled[j];
+              yAcc[j] += dij * xi;
+            }
+            yAcc[i] += sum;
+          }
+
+          // blocks below diag: fuse block^T * (xR*alpha) and block * (xS*alpha) in one read
+          for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
+            int64_t r = skel.chainRowSpan[p];
+            int64_t rBegin = skel.spanStart[r];
+            int64_t rSize = skel.spanStart[r + 1] - rBegin;
+            const T* __restrict__ bPtr = data + skel.chainData[p];
+            const T* xR = x + rBegin;
+            T* yR = y + rBegin;
+
+            if (sSize == 3) {
+              const T xs0 = xScaled[0], xs1 = xScaled[1], xs2 = xScaled[2];
+              T ya0 = yAcc[0], ya1 = yAcc[1], ya2 = yAcc[2];
+              for (int64_t i = 0; i < rSize; i++, bPtr += 3) {
+                const T xr = xR[i] * alpha;
+                const T b0 = bPtr[0], b1 = bPtr[1], b2 = bPtr[2];
+                yR[i] += b0 * xs0 + b1 * xs1 + b2 * xs2;
+                ya0 += b0 * xr;
+                ya1 += b1 * xr;
+                ya2 += b2 * xr;
+              }
+              yAcc[0] = ya0;
+              yAcc[1] = ya1;
+              yAcc[2] = ya2;
+            } else {
+              for (int64_t i = 0; i < rSize; i++, bPtr += sSize) {
+                const T xr = xR[i] * alpha;
+                T yr = 0;
+                for (int64_t j = 0; j < sSize; j++) {
+                  const T bij = bPtr[j];
+                  yr += bij * xScaled[j];
+                  yAcc[j] += bij * xr;
+                }
+                yR[i] += yr;
+              }
+            }
+          }
+
+          T* yS = y + sBegin;
+          for (int64_t j = 0; j < sSize; j++) {
+            yS[j] += yAcc[j];
+          }
+          continue;
+        }
+
         Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> outVecS(y + sBegin, sSize);
         Eigen::Map<const Eigen::Vector<T, Eigen::Dynamic>> inVecS(x + sBegin, sSize);
 
         // diagonal
-        int64_t cPtr = skel.chainColPtr[s];
         Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> dBlock(
             data + skel.chainData[cPtr], sSize, sSize);
-        outVecS.noalias() += dBlock.template triangularView<Eigen::Lower>() * inVecS * alpha;
-        outVecS.noalias() +=
-            dBlock.template triangularView<Eigen::StrictlyLower>().adjoint() * inVecS * alpha;
+        outVecS.noalias() += alpha * (dBlock.template selfadjointView<Eigen::Lower>() * inVecS);
 
         // blocks below diag
         for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
@@ -640,10 +637,10 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
           Eigen::Map<const Eigen::Vector<T, Eigen::Dynamic>> inVecR(x + rBegin, rSize);
           Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>> block(
               data + offset, sSize, rSize);  // swapped
-          outVecS.noalias() += block * inVecR * alpha;
+          outVecS.noalias() += alpha * (block * inVecR);
 
           Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> outVecR(y + rBegin, rSize);
-          outVecR.noalias() += block.transpose() * inVecS * alpha;
+          outVecR.noalias() += alpha * (block.transpose() * inVecS);
         }
       }
       return;
@@ -777,23 +774,51 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
         int64_t sBegin = skel.spanStart[s];
         int64_t sSize = skel.spanStart[s + 1] - sBegin;
         int64_t cPtr = skel.chainColPtr[s];
-        Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> dVec(y + sBegin, sSize);
 
         // diagonal
-        Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> dBlock(
-            data + skel.chainData[cPtr], sSize, sSize);
-        dBlock.template triangularView<Eigen::Lower>().solveInPlace(dVec);
+        smallSolveL(data + skel.chainData[cPtr], sSize, y + sBegin, sSize, 1);
 
         // blocks below diag
-        for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
-          int64_t r = skel.chainRowSpan[p];
-          int64_t rBegin = skel.spanStart[r];
-          int64_t rSize = skel.spanStart[r + 1] - rBegin;
-          int64_t offset = skel.chainData[p];
-          Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> outVec(y + rBegin, rSize);
-          Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> block(
-              data + offset, rSize, sSize);  // swapped
-          outVec.noalias() -= block * dVec;
+        if (sSize == 3) {
+          const T d0 = y[sBegin], d1 = y[sBegin + 1], d2 = y[sBegin + 2];
+          for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
+            int64_t r = skel.chainRowSpan[p];
+            int64_t rBegin = skel.spanStart[r];
+            int64_t rSize = skel.spanStart[r + 1] - rBegin;
+            const T* __restrict__ bPtr = data + skel.chainData[p];
+            T* __restrict__ out = y + rBegin;
+            for (int64_t i = 0; i < rSize; i++, bPtr += 3) {
+              out[i] -= bPtr[0] * d0 + bPtr[1] * d1 + bPtr[2] * d2;
+            }
+          }
+        } else if (sSize <= kSmallSolveMax) {
+          const T* __restrict__ dVec = y + sBegin;
+          for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
+            int64_t r = skel.chainRowSpan[p];
+            int64_t rBegin = skel.spanStart[r];
+            int64_t rSize = skel.spanStart[r + 1] - rBegin;
+            const T* __restrict__ bPtr = data + skel.chainData[p];
+            T* __restrict__ out = y + rBegin;
+            for (int64_t i = 0; i < rSize; i++, bPtr += sSize) {
+              T sum = 0;
+              for (int64_t j = 0; j < sSize; j++) {
+                sum += bPtr[j] * dVec[j];
+              }
+              out[i] -= sum;
+            }
+          }
+        } else {
+          Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> dVec(y + sBegin, sSize);
+          for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
+            int64_t r = skel.chainRowSpan[p];
+            int64_t rBegin = skel.spanStart[r];
+            int64_t rSize = skel.spanStart[r + 1] - rBegin;
+            int64_t offset = skel.chainData[p];
+            Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> outVec(y + rBegin, rSize);
+            Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>
+                block(data + offset, rSize, sSize);
+            outVec.noalias() -= block * dVec;
+          }
         }
       }
 
@@ -928,6 +953,53 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
         int64_t sBegin = skel.spanStart[s];
         int64_t sSize = skel.spanStart[s + 1] - sBegin;
         int64_t cPtr = skel.chainColPtr[s];
+
+        if (sSize <= kSmallSolveMax) {
+          T yBuf[kSmallSolveMax];
+          T* __restrict__ dst = y + sBegin;
+          for (int64_t j = 0; j < sSize; j++) {
+            yBuf[j] = dst[j];
+          }
+          if (sSize == 3) {
+            T y0 = yBuf[0], y1 = yBuf[1], y2 = yBuf[2];
+            for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
+              int64_t r = skel.chainRowSpan[p];
+              int64_t rBegin = skel.spanStart[r];
+              int64_t rSize = skel.spanStart[r + 1] - rBegin;
+              const T* __restrict__ bPtr = data + skel.chainData[p];
+              const T* __restrict__ in = y + rBegin;
+              for (int64_t i = 0; i < rSize; i++, bPtr += 3) {
+                const T yr = in[i];
+                y0 -= bPtr[0] * yr;
+                y1 -= bPtr[1] * yr;
+                y2 -= bPtr[2] * yr;
+              }
+            }
+            yBuf[0] = y0;
+            yBuf[1] = y1;
+            yBuf[2] = y2;
+          } else {
+            for (int64_t p = cPtr + 1, pEnd = skel.chainColPtr[s + 1]; p < pEnd; p++) {
+              int64_t r = skel.chainRowSpan[p];
+              int64_t rBegin = skel.spanStart[r];
+              int64_t rSize = skel.spanStart[r + 1] - rBegin;
+              const T* __restrict__ bPtr = data + skel.chainData[p];
+              const T* __restrict__ in = y + rBegin;
+              for (int64_t i = 0; i < rSize; i++, bPtr += sSize) {
+                const T yr = in[i];
+                for (int64_t j = 0; j < sSize; j++) {
+                  yBuf[j] -= bPtr[j] * yr;
+                }
+              }
+            }
+          }
+          smallSolveLt(data + skel.chainData[cPtr], sSize, yBuf, sSize, 1);
+          for (int64_t j = 0; j < sSize; j++) {
+            dst[j] = yBuf[j];
+          }
+          continue;
+        }
+
         Eigen::Map<Eigen::Vector<T, Eigen::Dynamic>> dVec(y + sBegin, sSize);
 
         // blocks below diag
@@ -1017,6 +1089,11 @@ struct BlasSolveCtx : CpuBaseSolveCtx<T> {
     }
   }
 
+  using CpuBaseSolveCtx<T>::kSmallSolveMax;
+  using CpuBaseSolveCtx<T>::smallSolveL;
+  using CpuBaseSolveCtx<T>::smallSolveLt;
+  using CpuBaseSolveCtx<T>::sparseElimSolveLRow;
+  using CpuBaseSolveCtx<T>::sparseElimSolveLtLump;
   using CpuBaseSolveCtx<T>::nRHS;
   using CpuBaseSolveCtx<T>::tmpBuf;
 
@@ -1060,16 +1137,22 @@ template <>
 void BlasSolveCtx<double>::gemv(const double* data, int64_t offM, int64_t nRows, int64_t nCols,
                                 const double* A, int64_t offA, int64_t lda, double alpha) {
   auto timer = sym.solveGemvStat.instance();
-  cblas_dgemm(CblasColMajor, CblasConjTrans, CblasNoTrans, nRHS, nRows, nCols, alpha, A + offA, lda,
-              data + offM, nCols, 0.0, tmpBuf.data(), nRHS);
+  if ((int64_t)tmpBuf.size() < nRows * nRHS) {
+    tmpBuf.resize(nRows * nRHS);
+  }
+  cblas_dgemm(CblasColMajor, CblasConjTrans, CblasNoTrans, nRows, nRHS, nCols, alpha, data + offM,
+              nCols, A + offA, lda, 0.0, tmpBuf.data(), nRows);
 }
 
 template <>
 void BlasSolveCtx<float>::gemv(const float* data, int64_t offM, int64_t nRows, int64_t nCols,
                                const float* A, int64_t offA, int64_t lda, float alpha) {
   auto timer = sym.solveGemvStat.instance();
-  cblas_sgemm(CblasColMajor, CblasConjTrans, CblasNoTrans, nRHS, nRows, nCols, alpha, A + offA, lda,
-              data + offM, nCols, 0.0, tmpBuf.data(), nRHS);
+  if ((int64_t)tmpBuf.size() < nRows * nRHS) {
+    tmpBuf.resize(nRows * nRHS);
+  }
+  cblas_sgemm(CblasColMajor, CblasConjTrans, CblasNoTrans, nRows, nRHS, nCols, alpha, data + offM,
+              nCols, A + offA, lda, 0.0, tmpBuf.data(), nRows);
 }
 
 template <>
@@ -1092,16 +1175,16 @@ template <>
 void BlasSolveCtx<double>::gemvT(const double* data, int64_t offM, int64_t nRows, int64_t nCols,
                                  double* A, int64_t offA, int64_t lda, double alpha) {
   auto timer = sym.solveGemvTStat.instance();
-  cblas_dgemm(CblasColMajor, CblasNoTrans, CblasConjTrans, nCols, nRHS, nRows, alpha, data + offM,
-              nCols, tmpBuf.data(), nRHS, 1.0, A + offA, lda);
+  cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, nCols, nRHS, nRows, alpha, data + offM,
+              nCols, tmpBuf.data(), nRows, 1.0, A + offA, lda);
 }
 
 template <>
 void BlasSolveCtx<float>::gemvT(const float* data, int64_t offM, int64_t nRows, int64_t nCols,
                                 float* A, int64_t offA, int64_t lda, float alpha) {
   auto timer = sym.solveGemvTStat.instance();
-  cblas_sgemm(CblasColMajor, CblasNoTrans, CblasConjTrans, nCols, nRHS, nRows, alpha, data + offM,
-              nCols, tmpBuf.data(), nRHS, 1.0, A + offA, lda);
+  cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, nCols, nRHS, nRows, alpha, data + offM,
+              nCols, tmpBuf.data(), nRows, 1.0, A + offA, lda);
 }
 #endif  // BASPACHO_USE_BLAS
 
